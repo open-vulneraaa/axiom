@@ -4538,8 +4538,77 @@ test('non-streaming: strips <think> tag block from assistant content', async () 
   })) as { content: Array<Record<string, unknown>> }
 
   expect(result.content).toEqual([
+    { type: 'thinking', thinking: 'user wants a greeting, respond briefly' },
     { type: 'text', text: 'Hey! How can I help you today?' },
   ])
+})
+
+test('streaming: inline <think> tag is emitted as a thinking block', async () => {
+  globalThis.fetch = asMockFetch(mock(async () => {
+    const chunks = makeStreamChunks([
+      {
+        id: 'chatcmpl-1',
+        object: 'chat.completion.chunk',
+        model: 'gpt-5-mini',
+        choices: [
+          {
+            index: 0,
+            delta: {
+              role: 'assistant',
+              content:
+                '<think>user wants a greeting, respond briefly</think>Hey! How can I help you today?',
+            },
+            finish_reason: null,
+          },
+        ],
+      },
+      {
+        id: 'chatcmpl-1',
+        object: 'chat.completion.chunk',
+        model: 'gpt-5-mini',
+        choices: [
+          {
+            index: 0,
+            delta: {},
+            finish_reason: 'stop',
+          },
+        ],
+      },
+    ])
+
+    return makeSseResponse(chunks)
+  }))
+
+  const client = createOpenAIShimClient({}) as OpenAIShimClient
+  const result = await client.beta.messages
+    .create({
+      model: 'gpt-5-mini',
+      system: 'test system',
+      messages: [{ role: 'user', content: 'hey' }],
+      max_tokens: 64,
+      stream: true,
+    })
+    .withResponse()
+
+  const thinkingDeltas: string[] = []
+  const textDeltas: string[] = []
+  let sawThinkingStart = false
+  for await (const event of result.data) {
+    if (event.type === 'content_block_start' && event.content_block?.type === 'thinking') {
+      sawThinkingStart = true
+    }
+    const delta = (event as { delta?: { type?: string; thinking?: string; text?: string } }).delta
+    if (delta?.type === 'thinking_delta' && typeof delta.thinking === 'string') {
+      thinkingDeltas.push(delta.thinking)
+    }
+    if (delta?.type === 'text_delta' && typeof delta.text === 'string') {
+      textDeltas.push(delta.text)
+    }
+  }
+
+  expect(sawThinkingStart).toBe(true)
+  expect(thinkingDeltas.join('')).toBe('user wants a greeting, respond briefly')
+  expect(textDeltas.join('')).toBe('Hey! How can I help you today?')
 })
 
 test('streaming: thinking block closed before tool call', async () => {

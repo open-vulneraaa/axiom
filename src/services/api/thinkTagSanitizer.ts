@@ -50,6 +50,58 @@ const ORPHAN_TAG_RE_G = new RegExp(
 
 const MAX_PARTIAL_TAG = 64
 
+export type ParsedThinkTagBlock =
+  | { type: 'text'; text: string }
+  | { type: 'thinking'; thinking: string }
+
+export interface ThinkTagFilterEvent {
+  type: 'text' | 'thinking'
+  text: string
+  closed?: boolean
+}
+
+export interface ThinkTagFilterOutput {
+  events: ThinkTagFilterEvent[]
+}
+
+export function parseThinkTags(text: string): ParsedThinkTagBlock[] {
+  if (!text) return []
+
+  const blocks: ParsedThinkTagBlock[] = []
+  let index = 0
+
+  while (index < text.length) {
+    const remaining = text.slice(index)
+    const open = OPEN_TAG_RE.exec(remaining)
+    if (!open) {
+      const tail = stripThinkTags(remaining)
+      if (tail) blocks.push({ type: 'text', text: tail })
+      break
+    }
+
+    const openIndex = index + open.index
+    if (openIndex > index) {
+      const prefix = stripThinkTags(text.slice(index, openIndex))
+      if (prefix) blocks.push({ type: 'text', text: prefix })
+    }
+
+    const openEnd = openIndex + open[0].length
+    const close = CLOSE_TAG_RE.exec(text.slice(openEnd))
+    if (!close) {
+      break
+    }
+
+    const thinkingText = text.slice(openEnd, openEnd + close.index)
+    if (thinkingText) {
+      blocks.push({ type: 'thinking', thinking: thinkingText })
+    }
+
+    index = openEnd + close.index + close[0].length
+  }
+
+  return blocks
+}
+
 /**
  * Remove reasoning/thinking blocks from a complete text body.
  *
@@ -72,6 +124,7 @@ export function stripThinkTags(text: string): string {
 
 export interface ThinkTagFilter {
   feed(chunk: string): string
+  feedWithThinking(chunk: string): ThinkTagFilterOutput
   flush(): string
   isInsideBlock(): boolean
 }
@@ -100,16 +153,35 @@ export function createThinkTagFilter(): ThinkTagFilter {
     return -1
   }
 
-  function feed(chunk: string): string {
-    if (!chunk) return ''
+  function emitText(output: ThinkTagFilterOutput, text: string) {
+    if (!text) return
+    const last = output.events.at(-1)
+    if (last?.type === 'text') {
+      last.text += text
+    } else {
+      output.events.push({ type: 'text', text })
+    }
+  }
+
+  function emitThinking(
+    output: ThinkTagFilterOutput,
+    text: string,
+    closed: boolean,
+  ) {
+    if (!text && !closed) return
+    output.events.push({ type: 'thinking', text, closed })
+  }
+
+  function feedWithThinking(chunk: string): ThinkTagFilterOutput {
+    if (!chunk) return { events: [] }
     buffer += chunk
-    let out = ''
+    const output: ThinkTagFilterOutput = { events: [] }
 
     while (buffer.length > 0) {
       if (!inside) {
         const open = OPEN_TAG_RE.exec(buffer)
         if (open) {
-          out += buffer.slice(0, open.index)
+          emitText(output, buffer.slice(0, open.index))
           buffer = buffer.slice(open.index + open[0].length)
           inside = true
           continue
@@ -117,17 +189,19 @@ export function createThinkTagFilter(): ThinkTagFilter {
 
         const partialStart = findPartialTagStart(buffer)
         if (partialStart === -1) {
-          out += buffer
+          emitText(output, buffer)
           buffer = ''
         } else {
-          out += buffer.slice(0, partialStart)
+          emitText(output, buffer.slice(0, partialStart))
           buffer = buffer.slice(partialStart)
         }
-        return out
+        return output
       }
 
       const close = CLOSE_TAG_RE.exec(buffer)
       if (close) {
+        const beforeClose = buffer.slice(0, close.index)
+        emitThinking(output, beforeClose, true)
         buffer = buffer.slice(close.index + close[0].length)
         inside = false
         continue
@@ -135,14 +209,24 @@ export function createThinkTagFilter(): ThinkTagFilter {
 
       const partialStart = findPartialTagStart(buffer)
       if (partialStart === -1) {
+        emitThinking(output, buffer, false)
         buffer = ''
       } else {
+        emitThinking(output, buffer.slice(0, partialStart), false)
         buffer = buffer.slice(partialStart)
       }
-      return out
+      return output
     }
 
-    return out
+    return output
+  }
+
+  function feed(chunk: string): string {
+    const result = feedWithThinking(chunk)
+    return result.events
+      .filter(event => event.type === 'text')
+      .map(event => event.text)
+      .join('')
   }
 
   function flush(): string {
@@ -158,5 +242,5 @@ export function createThinkTagFilter(): ThinkTagFilter {
     return held
   }
 
-  return { feed, flush, isInsideBlock: () => inside }
+  return { feed, feedWithThinking, flush, isInsideBlock: () => inside }
 }

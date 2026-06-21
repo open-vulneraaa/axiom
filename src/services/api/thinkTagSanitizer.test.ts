@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 
 import {
   createThinkTagFilter,
+  parseThinkTags,
   stripThinkTags,
 } from './thinkTagSanitizer.ts'
 
@@ -71,6 +72,14 @@ describe('stripThinkTags — whole-text cleanup', () => {
 
   test('handles empty input', () => {
     expect(stripThinkTags('')).toBe('')
+  })
+
+  test('parseThinkTags extracts reasoning blocks and visible text', () => {
+    expect(parseThinkTags('<think>user wants a greeting, respond briefly</think>Hey! How can I help you today?'))
+      .toEqual([
+        { type: 'thinking', thinking: 'user wants a greeting, respond briefly' },
+        { type: 'text', text: 'Hey! How can I help you today?' },
+      ])
   })
 })
 

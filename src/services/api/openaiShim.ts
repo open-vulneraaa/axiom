@@ -49,6 +49,7 @@ import {
 import { getSessionId } from '../../bootstrap/state.js'
 import {
   createThinkTagFilter,
+  parseThinkTags,
   stripThinkTags,
 } from './thinkTagSanitizer.js'
 import {
@@ -1617,26 +1618,72 @@ async function* openaiStreamToAnthropic(
     hasEmittedContentStart = false
   }
 
+  const emitTextOrThinkingEvents = async function* (
+    result: ReturnType<typeof thinkFilter.feedWithThinking>,
+    bufferVisibleText?: (text: string) => void,
+  ) {
+    for (const event of result.events) {
+      if (event.type === 'text') {
+        if (!event.text) continue
+
+        if (hasEmittedThinkingStart && !hasClosedThinking) {
+          yield { type: 'content_block_stop', index: contentBlockIndex }
+          contentBlockIndex++
+          hasClosedThinking = true
+        }
+
+        if (bufferVisibleText) {
+          bufferVisibleText(event.text)
+        } else {
+          if (!hasEmittedContentStart) {
+            yield {
+              type: 'content_block_start',
+              index: contentBlockIndex,
+              content_block: { type: 'text', text: '' },
+            }
+            hasEmittedContentStart = true
+          }
+          yield {
+            type: 'content_block_delta',
+            index: contentBlockIndex,
+            delta: { type: 'text_delta', text: event.text },
+          }
+        }
+        processStreamChunk(streamState, event.text)
+        continue
+      }
+
+      if (hasEmittedContentStart) {
+        yield* closeActiveContentBlock()
+      }
+      if (!hasEmittedThinkingStart || hasClosedThinking) {
+        yield {
+          type: 'content_block_start',
+          index: contentBlockIndex,
+          content_block: { type: 'thinking', thinking: '' },
+        }
+        hasEmittedThinkingStart = true
+        hasClosedThinking = false
+      }
+      if (event.text) {
+        yield {
+          type: 'content_block_delta',
+          index: contentBlockIndex,
+          delta: { type: 'thinking_delta', thinking: event.text },
+        }
+      }
+      if (event.closed && !hasClosedThinking) {
+        yield { type: 'content_block_stop', index: contentBlockIndex }
+        contentBlockIndex++
+        hasClosedThinking = true
+      }
+    }
+  }
+
   const emitTextDelta = async function* (text: string) {
     if (!text) return
-    if (!hasEmittedContentStart) {
-      yield {
-        type: 'content_block_start',
-        index: contentBlockIndex,
-        content_block: { type: 'text', text: '' },
-      }
-      hasEmittedContentStart = true
-    }
-
-    const visible = thinkFilter.feed(text)
-    if (visible) {
-      yield {
-        type: 'content_block_delta',
-        index: contentBlockIndex,
-        delta: { type: 'text_delta', text: visible },
-      }
-    }
-    processStreamChunk(streamState, text)
+    const result = thinkFilter.feedWithThinking(text)
+    yield* emitTextOrThinkingEvents(result)
   }
 
   const emitParsedRawToolCalls = async function* (
@@ -1760,10 +1807,10 @@ async function* openaiStreamToAnthropic(
 
           accumulatedText += delta.content
           if (isOllamaStream) {
-            const visible = thinkFilter.feed(delta.content)
-            if (visible) {
-              ollamaTextBuffer += visible
-            }
+            const result = thinkFilter.feedWithThinking(delta.content)
+            yield* emitTextOrThinkingEvents(result, visible => {
+              if (visible) ollamaTextBuffer += visible
+            })
           } else if (
             !hasEmittedContentStart &&
             bufferedRawToolCallsText === null &&
@@ -3387,10 +3434,18 @@ class OpenAIShimMessages {
           })
         }
       } else {
-        content.push({
-          type: 'text',
-          text: strippedContent,
-        })
+        const parsedBlocks = parseThinkTags(rawContent)
+        if (parsedBlocks.length === 0) {
+          content.push({ type: 'text', text: strippedContent })
+        } else {
+          for (const block of parsedBlocks) {
+            if (block.type === 'thinking') {
+              content.push({ type: 'thinking', thinking: block.thinking })
+            } else if (block.type === 'text') {
+              content.push({ type: 'text', text: block.text })
+            }
+          }
+        }
       }
     } else if (Array.isArray(rawContent) && rawContent.length > 0) {
       const parts: string[] = []
@@ -3420,10 +3475,18 @@ class OpenAIShimMessages {
             })
           }
         } else {
-          content.push({
-            type: 'text',
-            text: strippedContent,
-          })
+          const parsedBlocks = parseThinkTags(joined)
+          if (parsedBlocks.length === 0) {
+            content.push({ type: 'text', text: strippedContent })
+          } else {
+            for (const block of parsedBlocks) {
+              if (block.type === 'thinking') {
+                content.push({ type: 'thinking', thinking: block.thinking })
+              } else if (block.type === 'text') {
+                content.push({ type: 'text', text: block.text })
+              }
+            }
+          }
         }
       }
     }
